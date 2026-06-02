@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# winlayout — save and restore macOS window positions per app.
+#
+# Usage:
+#   winlayout displays                  list connected displays
+#   winlayout save <name> [app...]      save layout. If apps listed, only those.
+#   winlayout restore <name>            restore layout from file
+#   winlayout list                      list saved layouts
+#   winlayout show <name>               print a saved layout
+#   winlayout delete <name>             delete a saved layout
+#
+# Storage: ~/.config/winlayout/layouts/<name>.tsv
+# Format:  one line per window — app<TAB>winIndex<TAB>title<TAB>x<TAB>y<TAB>w<TAB>h
+
+set -euo pipefail
+
+DIR="$HOME/.config/winlayout/layouts"
+mkdir -p "$DIR"
+
+cmd_displays() {
+  /usr/bin/swift - <<'SWIFT'
+import AppKit
+import CoreGraphics
+var maxDisplays: UInt32 = 16
+var displays = [CGDirectDisplayID](repeating: 0, count: Int(maxDisplays))
+var count: UInt32 = 0
+CGGetActiveDisplayList(maxDisplays, &displays, &count)
+print("Displays (top-left origin, System Events coords):")
+for i in 0..<Int(count) {
+    let id = displays[i]
+    let b = CGDisplayBounds(id)
+    var name = "Display \(i+1)"
+    for s in NSScreen.screens {
+        if Int(s.frame.size.width) == Int(b.size.width) && Int(s.frame.size.height) == Int(b.size.height) {
+            name = s.localizedName
+        }
+    }
+    let primary = CGDisplayIsMain(id) != 0 ? " [PRIMARY]" : ""
+    print("  \(i+1). \(name)\(primary)")
+    print("     x=\(Int(b.origin.x)) y=\(Int(b.origin.y)) w=\(Int(b.size.width)) h=\(Int(b.size.height))")
+}
+SWIFT
+}
+
+cmd_save() {
+  local name="${1:?usage: winlayout save <name> [app...]}"
+  shift || true
+  local file="$DIR/$name.tsv"
+  local filter_apps=("$@")
+
+  # AppleScript dumps every window of every visible process. Output is TSV.
+  # We pass the optional filter list as a newline-joined string and filter in-script.
+  local filter_str=""
+  if [[ ${#filter_apps[@]} -gt 0 ]]; then
+    filter_str=$(printf '%s\n' "${filter_apps[@]}")
+  fi
+
+  local out
+  out=$(/usr/bin/osascript <<OSA
+on run
+  set filterText to "$filter_str"
+  set filterList to {}
+  if filterText is not "" then
+    set AppleScript's text item delimiters to linefeed
+    set filterList to text items of filterText
+    set AppleScript's text item delimiters to ""
+  end if
+
+  set output to ""
+  tell application "System Events"
+    set procList to (every process whose visible is true and background only is false)
+    repeat with p in procList
+      set procName to name of p
+      if (count of filterList) is 0 or filterList contains procName then
+        try
+          set wins to windows of p
+          set wIdx to 0
+          repeat with w in wins
+            set wIdx to wIdx + 1
+            try
+              set winTitle to name of w
+              if winTitle is missing value then set winTitle to ""
+              set pos to position of w
+              set sz to size of w
+              set output to output & procName & tab & wIdx & tab & winTitle & tab & ¬
+                (item 1 of pos) & tab & (item 2 of pos) & tab & ¬
+                (item 1 of sz) & tab & (item 2 of sz) & linefeed
+            end try
+          end repeat
+        end try
+      end if
+    end repeat
+  end tell
+  return output
+end run
+OSA
+  )
+
+  # Strip blank lines and windows with 0x0 size (sheets, hidden helpers).
+  printf '%s' "$out" | awk -F'\t' 'NF>=7 && ($6+0)>0 && ($7+0)>0' > "$file"
+
+  local n
+  n=$(wc -l < "$file" | tr -d ' ')
+  echo "Saved $n windows to $file"
+}
+
+cmd_restore() {
+  local name="${1:?usage: winlayout restore <name>}"
+  local file="$DIR/$name.tsv"
+  [[ -f "$file" ]] || { echo "No such layout: $name" >&2; exit 1; }
+
+  local restored=0 missed=0
+  while IFS=$'\t' read -r app idx title x y w h; do
+    [[ -z "$app" ]] && continue
+    if /usr/bin/osascript <<OSA >/dev/null 2>&1
+tell application "System Events"
+  tell process "$app"
+    try
+      set w to window $idx
+      set position of w to {$x, $y}
+      set size of w to {$w, $h}
+    on error
+      error "no window"
+    end try
+  end tell
+end tell
+OSA
+    then
+      restored=$((restored+1))
+    else
+      missed=$((missed+1))
+      echo "  miss: $app window $idx ($title)" >&2
+    fi
+  done < "$file"
+
+  echo "Restored $restored windows ($missed missed)"
+}
+
+cmd_list() {
+  ls -1 "$DIR" 2>/dev/null | sed 's/\.tsv$//' || true
+}
+
+cmd_show() {
+  local name="${1:?usage: winlayout show <name>}"
+  local file="$DIR/$name.tsv"
+  [[ -f "$file" ]] || { echo "No such layout: $name" >&2; exit 1; }
+  printf 'app\twin\ttitle\tx\ty\tw\th\n'
+  cat "$file"
+}
+
+cmd_delete() {
+  local name="${1:?usage: winlayout delete <name>}"
+  rm -f "$DIR/$name.tsv"
+  echo "Deleted $name"
+}
+
+case "${1:-}" in
+  displays|d) shift; cmd_displays "$@" ;;
+  save|s)     shift; cmd_save     "$@" ;;
+  restore|r)  shift; cmd_restore  "$@" ;;
+  list|ls)    shift; cmd_list     "$@" ;;
+  show)       shift; cmd_show     "$@" ;;
+  delete|rm)  shift; cmd_delete   "$@" ;;
+  ""|-h|--help|help)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    echo "unknown command: $1" >&2
+    exit 1
+    ;;
+esac
